@@ -1,0 +1,423 @@
++*In[ ]:*+
+[source, ipython3]
+----
+import requests
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, urljoin
+from bs4 import BeautifulSoup
+import time
+import re
+
+BASE = "http://testphp.vulnweb.com/" 
+DELAY = 0.4
+USER_AGENT = "MiniScannerFixed/1.0"
+
+SQLI_PAYLOADS = ["'"]
+XSS_PAYLOADS = ['<script>alert(1)</script>']
+SQL_ERROR_RE = re.compile(
+    r"(sql syntax|mysql|syntax error|odbc|you have an error in your sql syntax|warning: mysql)",
+    re.I
+)
+
+sess = requests.Session()
+sess.headers.update({"User-Agent": USER_AGENT})
+
+def simple_crawl(start, max_depth=1):
+    seen = set()
+    q = [(start, 0)]
+    param_urls = set()
+    while q:
+        url, depth = q.pop(0)
+        if url in seen or depth > max_depth:
+            continue
+        seen.add(url)
+        try:
+            time.sleep(DELAY)
+            r = sess.get(url, timeout=6)
+            if not r or r.status_code != 200:
+                continue
+            ct = r.headers.get("Content-Type", "")
+            if "html" not in ct.lower():
+                continue
+            soup = BeautifulSoup(r.text, "html.parser")
+            for a in soup.find_all("a", href=True):
+                full = urljoin(url, a['href'])
+                # normalize (remove fragment)
+                p = urlparse(full)
+                normalized = urlunparse((p.scheme, p.netloc, p.path, p.params, p.query, ""))
+                print("[debug] found link:", normalized)
+                if urlparse(normalized).netloc != urlparse(start).netloc:
+                    continue
+                if urlparse(normalized).query:
+                    param_urls.add(normalized)
+                if normalized not in seen and depth + 1 <= max_depth:
+                    q.append((normalized, depth + 1))
+        except Exception:
+            continue
+    return list(param_urls)
+
+def test_url_params(url):
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    findings = []
+    if not qs:
+        return findings
+    for param in qs:
+        for p in SQLI_PAYLOADS:
+            new = qs.copy()
+            new[param] = [p]
+            nq = urlencode(new, doseq=True)
+            inj = parsed._replace(query=nq)
+            inj_url = urlunparse(inj)
+            try:
+                time.sleep(DELAY)
+                r = sess.get(inj_url, timeout=6)
+                body = r.text.lower() if r and r.text else ""
+                if SQL_ERROR_RE.search(body) or (r and r.status_code >= 500):
+                    evidence = "sql_error" if SQL_ERROR_RE.search(body) else f"status_{r.status_code}"
+                    findings.append({
+                        "param": param,
+                        "test": "sqli",
+                        "payload": p,
+                        "injected_url": inj_url,
+                        "evidence": evidence
+                    })
+            except Exception:
+                pass
+        for p in XSS_PAYLOADS:
+            new = qs.copy()
+            new[param] = [p]
+            nq = urlencode(new, doseq=True)
+            inj = parsed._replace(query=nq)
+            inj_url = urlunparse(inj)
+            try:
+                time.sleep(DELAY)
+                r = sess.get(inj_url, timeout=6)
+                if r and p in r.text:
+                    findings.append({
+                        "param": param,
+                        "test": "xss",
+                        "payload": p,
+                        "injected_url": inj_url,
+                        "evidence": "payload_reflected"
+                    })
+            except Exception:
+                pass
+    return findings
+
+if __name__ == "__main__":
+    print("[*] Crawling...")
+    urls = simple_crawl(BASE, max_depth=1)
+    if not urls:
+        print("[-] No parameterized URLs found.")
+    for u in urls:
+        print(f"[+] Testing {u}")
+        res = test_url_params(u)
+        if not res:
+            print("   [-] No issues found for this URL (based on simple tests).")
+        else:
+            for f in res:
+                print(f"   [!] Possible {f['test']} on param '{f['param']}'")
+                print(f"       payload: {f['payload']}")
+                print(f"       evidence: {f['evidence']}")
+                print(f"       injected_url: {f['injected_url']}")
+        print()
+
+----
+
+
++*Out[ ]:*+
+----
+[*] Crawling...
+[debug] found link: https://www.acunetix.com/
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/
+[debug] found link: http://testphp.vulnweb.com/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/disclaimer.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/login.php
+[debug] found link: http://testphp.vulnweb.com/userinfo.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://www.acunetix.com
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/php-security-scanner/
+[debug] found link: https://www.acunetix.com/blog/articles/prevent-sql-injection-vulnerabilities-in-php-applications/
+[debug] found link: http://www.eclectasy.com/Fractal-Explorer/index.html
+[debug] found link: http://www.acunetix.com
+[debug] found link: http://testphp.vulnweb.com/privacy.php
+[debug] found link: mailto:wvs@acunetix.com
+[debug] found link: http://testphp.vulnweb.com/Mod_Rewrite_Shop/
+[debug] found link: http://testphp.vulnweb.com/hpp/
+[debug] found link: https://www.acunetix.com/
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/
+[debug] found link: http://testphp.vulnweb.com/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/disclaimer.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/login.php
+[debug] found link: http://testphp.vulnweb.com/userinfo.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://www.acunetix.com
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/php-security-scanner/
+[debug] found link: https://www.acunetix.com/blog/articles/prevent-sql-injection-vulnerabilities-in-php-applications/
+[debug] found link: http://www.eclectasy.com/Fractal-Explorer/index.html
+[debug] found link: http://www.acunetix.com
+[debug] found link: http://testphp.vulnweb.com/privacy.php
+[debug] found link: mailto:wvs@acunetix.com
+[debug] found link: http://testphp.vulnweb.com/Mod_Rewrite_Shop/
+[debug] found link: http://testphp.vulnweb.com/hpp/
+[debug] found link: https://www.acunetix.com/
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/
+[debug] found link: http://testphp.vulnweb.com/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/disclaimer.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://testphp.vulnweb.com/listproducts.php?cat=1
+[debug] found link: http://testphp.vulnweb.com/listproducts.php?cat=2
+[debug] found link: http://testphp.vulnweb.com/listproducts.php?cat=3
+[debug] found link: http://testphp.vulnweb.com/listproducts.php?cat=4
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/login.php
+[debug] found link: http://testphp.vulnweb.com/userinfo.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://www.acunetix.com
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/php-security-scanner/
+[debug] found link: https://www.acunetix.com/blog/articles/prevent-sql-injection-vulnerabilities-in-php-applications/
+[debug] found link: http://www.eclectasy.com/Fractal-Explorer/index.html
+[debug] found link: http://www.acunetix.com
+[debug] found link: http://testphp.vulnweb.com/privacy.php
+[debug] found link: mailto:wvs@acunetix.com
+[debug] found link: https://www.acunetix.com/
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/
+[debug] found link: http://testphp.vulnweb.com/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/disclaimer.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://testphp.vulnweb.com/artists.php?artist=1
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/artists.php?artist=2
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/artists.php?artist=3
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/login.php
+[debug] found link: http://testphp.vulnweb.com/userinfo.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://www.acunetix.com
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/php-security-scanner/
+[debug] found link: https://www.acunetix.com/blog/articles/prevent-sql-injection-vulnerabilities-in-php-applications/
+[debug] found link: http://www.eclectasy.com/Fractal-Explorer/index.html
+[debug] found link: http://www.acunetix.com
+[debug] found link: http://testphp.vulnweb.com/privacy.php
+[debug] found link: mailto:wvs@acunetix.com
+[debug] found link: https://www.acunetix.com/
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/
+[debug] found link: http://testphp.vulnweb.com/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/disclaimer.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://www.eclectasy.com/Fractal-Explorer/index.html
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/login.php
+[debug] found link: http://testphp.vulnweb.com/userinfo.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://www.acunetix.com
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/php-security-scanner/
+[debug] found link: https://www.acunetix.com/blog/articles/prevent-sql-injection-vulnerabilities-in-php-applications/
+[debug] found link: http://www.eclectasy.com/Fractal-Explorer/index.html
+[debug] found link: http://www.acunetix.com
+[debug] found link: http://testphp.vulnweb.com/privacy.php
+[debug] found link: mailto:wvs@acunetix.com
+[debug] found link: https://www.acunetix.com/
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/
+[debug] found link: http://testphp.vulnweb.com/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/disclaimer.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://testphp.vulnweb.com/login.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/login.php
+[debug] found link: http://testphp.vulnweb.com/userinfo.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://www.acunetix.com
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/php-security-scanner/
+[debug] found link: https://www.acunetix.com/blog/articles/prevent-sql-injection-vulnerabilities-in-php-applications/
+[debug] found link: http://www.eclectasy.com/Fractal-Explorer/index.html
+[debug] found link: http://www.acunetix.com
+[debug] found link: http://testphp.vulnweb.com/privacy.php
+[debug] found link: mailto:wvs@acunetix.com
+[debug] found link: https://www.acunetix.com/
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/
+[debug] found link: http://testphp.vulnweb.com/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/disclaimer.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/login.php
+[debug] found link: http://testphp.vulnweb.com/userinfo.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://www.acunetix.com
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/php-security-scanner/
+[debug] found link: https://www.acunetix.com/blog/articles/prevent-sql-injection-vulnerabilities-in-php-applications/
+[debug] found link: http://www.eclectasy.com/Fractal-Explorer/index.html
+[debug] found link: http://www.acunetix.com
+[debug] found link: http://testphp.vulnweb.com/privacy.php
+[debug] found link: mailto:wvs@acunetix.com
+[debug] found link: javascript:loadSomething('artists.php');
+[debug] found link: javascript:loadSomething('categories.php');
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: https://www.acunetix.com/
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/
+[debug] found link: http://testphp.vulnweb.com/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/disclaimer.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://testphp.vulnweb.com/signup.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/login.php
+[debug] found link: http://testphp.vulnweb.com/userinfo.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://www.acunetix.com
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/php-security-scanner/
+[debug] found link: https://www.acunetix.com/blog/articles/prevent-sql-injection-vulnerabilities-in-php-applications/
+[debug] found link: http://www.eclectasy.com/Fractal-Explorer/index.html
+[debug] found link: http://www.acunetix.com
+[debug] found link: http://testphp.vulnweb.com/privacy.php
+[debug] found link: mailto:wvs@acunetix.com
+[debug] found link: https://www.acunetix.com/
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/
+[debug] found link: http://testphp.vulnweb.com/index.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/disclaimer.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://testphp.vulnweb.com/signup.php
+[debug] found link: http://testphp.vulnweb.com/categories.php
+[debug] found link: http://testphp.vulnweb.com/artists.php
+[debug] found link: http://testphp.vulnweb.com/cart.php
+[debug] found link: http://testphp.vulnweb.com/login.php
+[debug] found link: http://testphp.vulnweb.com/userinfo.php
+[debug] found link: http://testphp.vulnweb.com/guestbook.php
+[debug] found link: http://testphp.vulnweb.com/AJAX/index.php
+[debug] found link: http://www.acunetix.com
+[debug] found link: https://www.acunetix.com/vulnerability-scanner/php-security-scanner/
+[debug] found link: https://www.acunetix.com/blog/articles/prevent-sql-injection-vulnerabilities-in-php-applications/
+[debug] found link: http://www.eclectasy.com/Fractal-Explorer/index.html
+[debug] found link: http://www.acunetix.com
+[debug] found link: http://testphp.vulnweb.com/privacy.php
+[debug] found link: mailto:wvs@acunetix.com
+[debug] found link: http://testphp.vulnweb.com/Mod_Rewrite_Shop/Details/network-attached-storage-dlink/1/
+[debug] found link: http://testphp.vulnweb.com/Mod_Rewrite_Shop/Details/network-attached-storage-dlink/1/
+[debug] found link: http://testphp.vulnweb.com/Mod_Rewrite_Shop/Details/web-camera-a4tech/2/
+[debug] found link: http://testphp.vulnweb.com/Mod_Rewrite_Shop/Details/web-camera-a4tech/2/
+[debug] found link: http://testphp.vulnweb.com/Mod_Rewrite_Shop/Details/color-printer/3/
+[debug] found link: http://testphp.vulnweb.com/Mod_Rewrite_Shop/Details/color-printer/3/
+[debug] found link: http://testphp.vulnweb.com/hpp/?pp=12
+[debug] found link: http://blog.mindedsecurity.com/2009/05/client-side-http-parameter-pollution.html
+[+] Testing http://testphp.vulnweb.com/hpp/?pp=12
+   [!] Possible xss on param 'pp'
+       payload: <script>alert(1)</script>
+       evidence: payload_reflected
+       injected_url: http://testphp.vulnweb.com/hpp/?pp=%3Cscript%3Ealert%281%29%3C%2Fscript%3E
+
+[+] Testing http://testphp.vulnweb.com/listproducts.php?cat=1
+   [!] Possible sqli on param 'cat'
+       payload: '
+       evidence: sql_error
+       injected_url: http://testphp.vulnweb.com/listproducts.php?cat=%27
+   [!] Possible xss on param 'cat'
+       payload: <script>alert(1)</script>
+       evidence: payload_reflected
+       injected_url: http://testphp.vulnweb.com/listproducts.php?cat=%3Cscript%3Ealert%281%29%3C%2Fscript%3E
+
+[+] Testing http://testphp.vulnweb.com/listproducts.php?cat=2
+   [!] Possible sqli on param 'cat'
+       payload: '
+       evidence: sql_error
+       injected_url: http://testphp.vulnweb.com/listproducts.php?cat=%27
+   [!] Possible xss on param 'cat'
+       payload: <script>alert(1)</script>
+       evidence: payload_reflected
+       injected_url: http://testphp.vulnweb.com/listproducts.php?cat=%3Cscript%3Ealert%281%29%3C%2Fscript%3E
+
+[+] Testing http://testphp.vulnweb.com/artists.php?artist=2
+   [!] Possible sqli on param 'artist'
+       payload: '
+       evidence: sql_error
+       injected_url: http://testphp.vulnweb.com/artists.php?artist=%27
+   [!] Possible xss on param 'artist'
+       payload: <script>alert(1)</script>
+       evidence: payload_reflected
+       injected_url: http://testphp.vulnweb.com/artists.php?artist=%3Cscript%3Ealert%281%29%3C%2Fscript%3E
+
+[+] Testing http://testphp.vulnweb.com/listproducts.php?cat=4
+   [!] Possible sqli on param 'cat'
+       payload: '
+       evidence: sql_error
+       injected_url: http://testphp.vulnweb.com/listproducts.php?cat=%27
+   [!] Possible xss on param 'cat'
+       payload: <script>alert(1)</script>
+       evidence: payload_reflected
+       injected_url: http://testphp.vulnweb.com/listproducts.php?cat=%3Cscript%3Ealert%281%29%3C%2Fscript%3E
+
+[+] Testing http://testphp.vulnweb.com/artists.php?artist=1
+----
+
+
++*In[ ]:*+
+[source, ipython3]
+----
+
+----
